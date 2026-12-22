@@ -1,0 +1,582 @@
+/**
+ * azgames.io - Banner Ad Manager (parent pages: home / game / category)
+ * Version: 1.0.0
+ *
+ * Preroll lives in a different document (the embed iframe) and is handled by
+ * /ads/preroll.js. The two files are never loaded on the same page.
+ *
+ * window.BannerConfig = {
+ *     enabled: bool,              // master gate for this document
+ *     network: "weegooads",        // page default; a container's network class wins
+ *     debug:   bool,
+ *     page:    "home" | "category" | "game",   // logging only
+ *     gameId:  "cowboy-safari",                // logging only
+ *
+ *     // The slot list IS configuration - never hard-coded here, so adding a
+ *     // slot or renaming a placement only touches the backend.
+ *     slots: {
+ *         "ads-leaderboard": {
+ *             sizes: { desktop: [970,90], tablet: [728,90], mobile: [336,100] },
+ *             weegoo: "",      // placement id / class given by Weegoo
+ *             adsense: "",    // data-ad-slot
+ *             gam: ""         // ad unit path
+ *         }, ...
+ *     },
+ *
+ *     // Only networks with complete credentials appear here.
+ *     networks: { adsense: { client: "ca-pub-…" }, gam: {} }
+ * }
+ *
+ * Markup contract:
+ *     <div class="ads-class weegooads">          <- network = a class on the container
+ *         <div class="ads-top-txt"><span>Advertisement</span></div>
+ *         <div class="ads ads-leaderboard"></div>   <- slot name = a class on .ads
+ *     </div>
+ *
+ * The network class is what lets this file COUNT the networks actually used by
+ * the page and load only those SDKs - instead of <head> loading one network
+ * unconditionally while the body asks for another. Drop the class and the
+ * container falls back to BannerConfig.network, so a page using a single
+ * network needs no class at all.
+ *
+ * RULES
+ *   - This file OWNS SDK loading. <head> no longer injects any ad network
+ *     script; a network's SDK is fetched only when the markup asks for it.
+ *   - Never load the same SDK twice - every loader is guarded by a src check.
+ *   - A slot that cannot be filled is left exactly as it is: log the reason,
+ *     never throw, never hide. A grey placeholder beats a broken page.
+ **/
+(function () {
+    "use strict";
+
+    var CONFIG = {
+        debugMode: false,
+        lazyRootMargin: '200px',
+        unfilledChecks: [2000, 5000, 10000],
+        collapseUnfilled: true,
+        adsenseScriptUrl: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js',
+        gptScriptUrl: 'https://securepubads.g.doubleclick.net/tag/js/gpt.js',
+        // must stay identical to ads/preroll.js - the two files load the same SDK
+        weegooConfigUrl: 'https://universal.wgplayer.com',
+        weegooTagUrl: 'https://universal.wgplayer.com/tag/',
+        // must mirror rs/css/all.css (ADS CONTAINER & SLOTS)
+        mobileMaxWidth: 767.95,
+        tabletMaxWidth: 1199.95
+    };
+
+    function debugLog(message) {
+        if (!CONFIG.debugMode) return;
+        var args = Array.prototype.slice.call(arguments, 1);
+        console.log.apply(console, ['[Banner] ' + message].concat(args));
+    }
+
+    function once(fn) {
+        var called = false;
+        return function () {
+            if (called) return;
+            called = true;
+            return fn.apply(null, arguments);
+        };
+    }
+
+    function hasClass(el, name) {
+        if (!el) return false;
+        if (el.classList) return el.classList.contains(name);
+        return (' ' + (el.className || '') + ' ').indexOf(' ' + name + ' ') > -1;
+    }
+
+    function isVisible(el) {
+        if (!el) return false;
+        var rect = el.getBoundingClientRect();
+        return !!(rect.width || rect.height);
+    }
+
+    function deviceBucket() {
+        var w = window.innerWidth || document.documentElement.clientWidth;
+        if (w <= CONFIG.mobileMaxWidth) return 'mobile';
+        if (w <= CONFIG.tabletMaxWidth) return 'tablet';
+        return 'desktop';
+    }
+
+    function loadScriptOnce(src, match, attrs, done) {
+        if (match && document.querySelector('script[src*="' + match + '"]')) {
+            debugLog('script already present, reusing:', match);
+            done(true);
+            return;
+        }
+        var s = document.createElement('script');
+        s.async = true;
+        s.src = src;
+        for (var key in attrs) {
+            if (attrs.hasOwnProperty(key)) s.setAttribute(key, attrs[key]);
+        }
+        s.onload = function () { done(true); };
+        s.onerror = function () { debugLog('script failed to load:', src); done(false); };
+        document.head.appendChild(s);
+    }
+
+    // ========================================================================
+    // PURE HELPERS (no DOM state - unit-testable on their own)
+    // ========================================================================
+
+    /** Slot name = the one class from BannerConfig.slots this element carries. */
+    function slotNameOf(el, slots) {
+        if (!el || !slots) return null;
+        for (var name in slots) {
+            if (slots.hasOwnProperty(name) && hasClass(el, name)) return name;
+        }
+        return null;
+    }
+
+    /** The .ads-class wrapper of a slot, or null when the markup is malformed. */
+    function containerOf(el) {
+        var parent = el && el.parentNode;
+        return (parent && hasClass(parent, 'ads-class')) ? parent : null;
+    }
+
+    /**
+     * The network declared on a container, matched against the adapter registry
+     * so layout classes (ads-margin, ads-hide-mobile, ...) can never be read as
+     * a network name. Two network classes on one container is a markup bug: take
+     * the first in adapter order and say so, rather than picking at random.
+     */
+    function networkClassOf(container) {
+        if (!container) return null;
+        var found = [];
+        for (var i = 0; i < NETWORK_ORDER.length; i++) {
+            if (hasClass(container, NETWORK_ORDER[i])) found.push(NETWORK_ORDER[i]);
+        }
+        if (found.length > 1) {
+            debugLog('markup warning: container declares several networks [' +
+                found.join(', ') + '] - using "' + found[0] + '"');
+        }
+        return found.length ? found[0] : null;
+    }
+
+    /** container class -> page default -> weegooads */
+    function resolveNetwork(el, cfg) {
+        return networkClassOf(containerOf(el)) || (cfg && cfg.network) || 'weegooads';
+    }
+
+    /** [width, height] for the current viewport, falling back to desktop. */
+    function sizeFor(cfg, slot) {
+        var def = cfg && cfg.slots && cfg.slots[slot];
+        var sizes = def && def.sizes;
+        if (!sizes) return null;
+        return sizes[deviceBucket()] || sizes.desktop || null;
+    }
+
+    /** Per-slot placement id for one network, '' when not configured yet. */
+    function slotOption(cfg, slot, key) {
+        var def = cfg && cfg.slots && cfg.slots[slot];
+        return (def && def[key]) ? def[key] : '';
+    }
+
+    function collapse(el, why) {
+        var box = (el.parentNode && hasClass(el.parentNode, 'ads-class')) ? el.parentNode : el;
+        if (box.getAttribute('data-ads-collapsed')) return;
+        box.setAttribute('data-ads-collapsed', '1');
+        box.style.display = 'none';
+        debugLog('collapsed:', why);
+    }
+
+    // Bounded check - no endless setInterval scanning the whole document
+    function scheduleUnfilledCheck(ins, el, slot) {
+        if (!CONFIG.collapseUnfilled) return;
+        for (var i = 0; i < CONFIG.unfilledChecks.length; i++) {
+            setTimeout(function () {
+                if (ins.getAttribute('data-ad-status') === 'unfilled') {
+                    collapse(el, slot + ' reported unfilled');
+                }
+            }, CONFIG.unfilledChecks[i]);
+        }
+    }
+
+    // ========================================================================
+    // ADAPTERS
+    //   isConfigured(netCfg) - false => the slot is skipped, silently and safely
+    //   init(netCfg, done)   - called at most once per network; done(ok)
+    //   fill(el, slot, cfg)  - render into el; true if something was rendered
+    // ========================================================================
+
+    /**
+     * Load the Weegoo SDK - byte for byte the same pair of scripts ads/preroll.js
+     * loads, so the two files can never disagree about what "weegooads" means.
+     *
+     * This REPLACES the old unconditional <head> injection of the ads_script
+     * option: it runs only when a container on this page actually declares the
+     * weegooads class, so a page using only adsense never pulls Weegoo in.
+     *
+     * Params are passed unencoded on purpose - same as preroll.js and as the
+     * snippet Weegoo hands out. Do not "fix" one file without the other.
+     */
+    function loadWeegooScripts() {
+        if (document.querySelector('script[src*="wgplayer.com"]')) {
+            debugLog('weegooads: tag already present - reusing it');
+            return;
+        }
+
+        var conf = document.createElement('script');
+        conf.src = CONFIG.weegooConfigUrl;
+        document.head.appendChild(conf);
+
+        (function (e, t) {
+            var a = e.createElement("script");
+            var m = e.getElementsByTagName("script")[0];
+            a.async = 1;
+            a.src = t;
+            a.fetchPriority = 'high';
+            m.parentNode.insertBefore(a, m);
+        })(document, CONFIG.weegooTagUrl + "?lh=" + window.location.hostname +
+            "&wp=" + window.location.pathname + "&ws=" + window.location.search);
+
+        debugLog('weegooads: SDK loaded (config + tag)');
+    }
+
+    /**
+     * TODO (step 3): implement once Weegoo hands over the container snippet.
+     * Everything Weegoo-specific about banners must stay inside this function.
+     * Until then it returns false, i.e. exactly today's behaviour: the site-wide
+     * ads_script tag is the only thing touching the page.
+     */
+    function renderWeegooSlot(el, placement, size) {
+        debugLog('weegooads: renderWeegooSlot() not implemented yet - waiting for the Weegoo markup.',
+            'placement =', placement, 'size =', size);
+        return false;
+    }
+
+    var gamSlotSeq = 0;
+
+    var adapters = {
+        weegooads: {
+            // No credentials: the SDK figures the site out from the tag URL
+            isConfigured: function () { return true; },
+            init: function (net, done) {
+                loadWeegooScripts();
+                done(true);
+            },
+            fill: function (el, slot, cfg) {
+                var placement = slotOption(cfg, slot, 'weegoo');
+                if (!placement) {
+                    debugLog('weegooads: no placement configured for', slot);
+                    return false;
+                }
+                return renderWeegooSlot(el, placement, sizeFor(cfg, slot));
+            }
+        },
+
+        adsense: {
+            isConfigured: function (net) { return !!(net && net.client); },
+            init: function (net, done) {
+                // Load WITHOUT ?client= so AdSense Auto Ads (interstitials/overlays)
+                // stay off. Manual slots still work: each <ins> carries data-ad-client.
+                loadScriptOnce(CONFIG.adsenseScriptUrl, 'adsbygoogle.js',
+                    { crossorigin: 'anonymous' }, done);
+            },
+            fill: function (el, slot, cfg) {
+                var net = cfg.networks.adsense;
+                var id = slotOption(cfg, slot, 'adsense');
+                if (!id) {
+                    debugLog('adsense: no data-ad-slot configured for', slot);
+                    return false;
+                }
+                var size = sizeFor(cfg, slot);
+                if (!size) {
+                    debugLog('adsense: no size for', slot);
+                    return false;
+                }
+
+                var ins = document.createElement('ins');
+                ins.className = 'adsbygoogle';
+                ins.style.cssText = 'display:inline-block;width:' + size[0] + 'px;height:' + size[1] + 'px';
+                ins.setAttribute('data-ad-client', net.client);
+                ins.setAttribute('data-ad-slot', id);
+                el.appendChild(ins);
+
+                (window.adsbygoogle = window.adsbygoogle || []).push({});
+                scheduleUnfilledCheck(ins, el, slot);
+                return true;
+            }
+        },
+
+        gam: {
+            // Per-slot ad unit paths live in cfg.slots[x].gam; the network key only
+            // needs to exist for GAM to be considered enabled.
+            isConfigured: function (net) { return !!net; },
+            init: function (net, done) {
+                loadScriptOnce(CONFIG.gptScriptUrl, 'gpt.js', {}, function (ok) {
+                    if (!ok) { done(false); return; }
+                    window.googletag = window.googletag || { cmd: [] };
+                    window.googletag.cmd.push(function () {
+                        // One listener for every slot; enableServices() runs exactly once
+                        window.googletag.pubads().addEventListener('slotRenderEnded', function (event) {
+                            var box = document.getElementById(event.slot.getSlotElementId());
+                            debugLog('gam: slotRenderEnded', event.slot.getSlotElementId(), 'isEmpty =', event.isEmpty);
+                            if (event.isEmpty && box && CONFIG.collapseUnfilled) {
+                                collapse(box, 'gam returned an empty slot');
+                            }
+                        });
+                        window.googletag.enableServices();
+                        done(true);
+                    });
+                });
+            },
+            fill: function (el, slot, cfg) {
+                var unit = slotOption(cfg, slot, 'gam');
+                if (!unit) {
+                    debugLog('gam: no ad unit path configured for', slot);
+                    return false;
+                }
+                var size = sizeFor(cfg, slot);
+                if (!size) {
+                    debugLog('gam: no size for', slot);
+                    return false;
+                }
+                if (!el.id) el.id = 'gam-' + slot + '-' + (++gamSlotSeq);
+                var domId = el.id;
+
+                window.googletag.cmd.push(function () {
+                    var s = window.googletag.defineSlot(unit, size, domId);
+                    if (!s) {
+                        debugLog('gam: defineSlot failed for', unit);
+                        return;
+                    }
+                    s.addService(window.googletag.pubads());
+                    window.googletag.display(domId);
+                });
+                return true;
+            }
+        }
+    };
+
+    // Valid network class names + the tie-break order when a container carries
+    // more than one. Derived from the registry so adding an adapter is enough.
+    var NETWORK_ORDER = keysOf(adapters);
+
+    // Per-network init state, so a network's SDK loads once and fills queue up
+    var netState = {};
+
+    function ensureInit(name, netCfg, done) {
+        var st = netState[name] || (netState[name] = { status: 'idle', queue: [] });
+
+        if (st.status === 'ready') { done(true); return; }
+        if (st.status === 'failed') { done(false); return; }
+
+        st.queue.push(done);
+        if (st.status === 'loading') return;
+        st.status = 'loading';
+
+        var finish = once(function (ok) {
+            st.status = ok ? 'ready' : 'failed';
+            var queued = st.queue;
+            st.queue = [];
+            for (var i = 0; i < queued.length; i++) queued[i](ok);
+        });
+
+        try {
+            adapters[name].init(netCfg, function (ok) { finish(ok !== false); });
+        } catch (e) {
+            debugLog('network "' + name + '" init threw -', e);
+            finish(false);
+        }
+    }
+
+    // ========================================================================
+    // MANAGER
+    // ========================================================================
+    var BannerManager = {
+        config: null,
+        initialized: false,
+
+        init: function () {
+            if (this.initialized) {
+                debugLog('already initialized, skipping');
+                return;
+            }
+
+            var cfg = window.BannerConfig;
+            if (!cfg) {
+                debugLog('BannerConfig not found');
+                return;
+            }
+
+            CONFIG.debugMode = !!cfg.debug || /[?&]debug=1/.test(window.location.search);
+            this.config = cfg;
+            this.initialized = true;
+
+            if (!cfg.enabled) {
+                debugLog('banner ads disabled for this document');
+                return;
+            }
+            if (!cfg.slots) {
+                debugLog('BannerConfig.slots missing - nothing to discover');
+                return;
+            }
+
+            debugLog('page =', cfg.page || '?', '| default network =', cfg.network,
+                '| known slots =', keysOf(cfg.slots).join(', '));
+            this.scan();
+        },
+
+        /** Find every slot not handled yet and queue it for filling. */
+        scan: function () {
+            var self = this;
+            var els = document.querySelectorAll('.ads-class .ads');
+            var pending = [];
+
+            for (var i = 0; i < els.length; i++) {
+                var el = els[i];
+                if (el.getAttribute('data-ads-filled')) continue;
+
+                var slot = slotNameOf(el, this.config.slots);
+                if (!slot) {
+                    debugLog('skip: no known slot class on', '.' + (el.className || '(no class)'));
+                    continue;
+                }
+                if (!isVisible(el)) {
+                    debugLog('skip:', slot, '- hidden by CSS at this breakpoint');
+                    continue;
+                }
+                pending.push({ el: el, slot: slot });
+            }
+
+            debugLog('discovered', pending.length, 'slot(s) of', els.length, 'container(s)');
+            if (!pending.length) return;
+
+            this.warmup(pending);
+
+            if (!window.IntersectionObserver) {
+                debugLog('no IntersectionObserver - filling everything now');
+                for (var j = 0; j < pending.length; j++) {
+                    this.fillSlot(pending[j].el, pending[j].slot);
+                }
+                return;
+            }
+
+            var observer = new window.IntersectionObserver(function (entries) {
+                for (var k = 0; k < entries.length; k++) {
+                    if (!entries[k].isIntersecting) continue;
+                    var target = entries[k].target;
+                    observer.unobserve(target);
+                    self.fillSlot(target, slotNameOf(target, self.config.slots));
+                }
+            }, { rootMargin: CONFIG.lazyRootMargin });
+
+            for (var m = 0; m < pending.length; m++) {
+                observer.observe(pending[m].el);
+            }
+        },
+
+        /**
+         * Count the networks this page's markup actually asks for and start
+         * their SDKs right away. Filling stays lazy - but a slot below the fold
+         * must not wait for the scroll before it even begins DOWNLOADING its
+         * SDK, and a page using only AdSense must not pull the Weegoo tag.
+         */
+        warmup: function (pending) {
+            var cfg = this.config;
+            var networks = (cfg.networks || {});
+            var seen = {};
+            var wanted = [];
+            var i;
+
+            for (i = 0; i < pending.length; i++) {
+                var name = resolveNetwork(pending[i].el, cfg);
+                if (seen[name]) continue;
+                seen[name] = true;
+                wanted.push(name);
+            }
+            debugLog('networks used by this page:', wanted.join(', '));
+
+            for (i = 0; i < wanted.length; i++) {
+                var net = wanted[i];
+                if (!adapters[net]) continue;                        // fillSlot logs why
+                if (!adapters[net].isConfigured(networks[net])) continue;
+                debugLog('preloading SDK for', net);
+                ensureInit(net, networks[net], function () {});
+            }
+        },
+
+        fillSlot: function (el, slot) {
+            if (!el || !slot) return;
+            if (el.getAttribute('data-ads-filled')) return;
+
+            var cfg = this.config;
+            var name = resolveNetwork(el, cfg);
+            var adapter = adapters[name];
+
+            if (!adapter) {
+                debugLog('skip:', slot, '- unknown network "' + name + '"');
+                return;
+            }
+
+            var netCfg = (cfg.networks || {})[name];
+            if (!adapter.isConfigured(netCfg)) {
+                debugLog('skip:', slot, '- network "' + name + '" has no credentials configured');
+                return;
+            }
+
+            // Mark before the async init so a second pass can never double-fill
+            el.setAttribute('data-ads-filled', '1');
+
+            ensureInit(name, netCfg, function (ok) {
+                if (!ok) {
+                    debugLog('skip:', slot, '- network "' + name + '" failed to initialise');
+                    return;
+                }
+                var filled = false;
+                try {
+                    filled = adapter.fill(el, slot, cfg);
+                } catch (e) {
+                    debugLog('network "' + name + '" threw while filling', slot, '-', e);
+                    return;
+                }
+                debugLog(filled ? 'filled:' : 'no-op:', slot, 'via', name);
+            });
+        },
+
+        /** Re-scan for slots added after load (AJAX). Already-handled slots are skipped. */
+        refresh: function () {
+            if (!this.initialized || !this.config || !this.config.enabled) return;
+            debugLog('refresh requested');
+            this.scan();
+        },
+
+        // exposed for the offline test harness
+        _internals: {
+            slotNameOf: slotNameOf,
+            resolveNetwork: resolveNetwork,
+            networkClassOf: networkClassOf,
+            containerOf: containerOf,
+            deviceBucket: deviceBucket,
+            sizeFor: sizeFor,
+            slotOption: slotOption,
+            adapters: adapters,
+            config: CONFIG
+        }
+    };
+
+    function keysOf(obj) {
+        var out = [];
+        for (var k in obj) { if (obj.hasOwnProperty(k)) out.push(k); }
+        return out;
+    }
+
+    function domReady() {
+        var run = function () {
+            if (window.BannerConfig) BannerManager.init();
+        };
+        if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", run);
+        } else {
+            run();
+        }
+    }
+
+    // preroll.js owns AdManager in the embed document; here we only add to it
+    window.AdManager = window.AdManager || {};
+    window.AdManager.banner = BannerManager;
+    window.AdManager.toggleDebug = function (enabled) { CONFIG.debugMode = enabled; };
+
+    domReady();
+})();
